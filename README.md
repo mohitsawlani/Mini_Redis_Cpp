@@ -1,11 +1,11 @@
-# Mini Redis — In-Memory Key-Value Store
+# Mini Redis — In-Memory Key Value Store
 
 A simplified Redis-like in-memory key-value store written in C++, supporting O(1) operations, LRU eviction, TTL-based expiry, and snapshot persistence to disk.
 
 ## Features
 
 - `SET`, `GET`, `DEL`, `EXISTS` — all O(1) average case
-- **LRU eviction** — when the store hits capacity, the least recently used key is evicted automatically
+- **LRU eviction** — If store hits capacity then the least recently used key is evicted automatically
 - **TTL / expiry** — keys can optionally expire after N seconds
 - **Persistence** — state is saved to `store.txt` on exit (or via `SAVE`) and reloaded on startup
 
@@ -45,17 +45,35 @@ not found
 
 ## Design decisions
 
-**Why a hashmap + doubly linked list for LRU?**
-A `std::list<Node>` keeps items ordered from most recently used (front) to least recently used (back). A `std::unordered_map<string, list<Node>::iterator>` maps each key directly to its position in that list. This gives O(1) access to any node (via the map) and O(1) reordering (via `list::splice`, which moves a node without invalidating any iterators). Without the map, finding a node to move would be O(n).
+# Design Decisions
 
-**Why is TTL a separate map instead of being stored on the Node?**
-Most keys in a typical cache don't have a TTL. Keeping expiry in its own `unordered_map<string, time_point>` means keys without a TTL carry no extra overhead, and the eviction/LRU logic doesn't need to know anything about time at all — the two concerns stay decoupled.
+A few notes on the reasoning behind some of the trickier choices in this cache — mostly so future me (or anyone else reading the code) doesn't have to guess.
 
-**Why doesn't `EXISTS` update recency, but `GET` does?**
-`GET` represents an actual use of the value, so it counts as "recently used." `EXISTS` is just a existence check — it doesn't touch the value — so it deliberately does not refresh the key's position in the LRU order.
+## Why a hashmap *and* a doubly linked list for LRU?
 
-**Why file-based persistence instead of a real database?**
-Keeps the project dependency-free and easy to build anywhere. The save/load logic is intentionally simple: a tab-separated snapshot of current keys and values.
+The linked list (`std::list<Node>`) keeps entries ordered by recency — most recently used at the front, least recently used at the back. That solves ordering, but on its own a list is bad at lookups: finding a specific node means scanning through it, which is O(n).
+
+The hashmap fixes that. `std::unordered_map<string, list<Node>::iterator>` points every key straight at its exact spot in the list, so lookup is O(1). And because `std::list` doesn't invalidate iterators when nodes move around (unlike a vector), we can use `splice()` to relocate a node to the front in O(1) too — no copying, no dangling pointers.
+
+Put together: the map gets you to the right node instantly, the list keeps everything ordered, and moving a node costs almost nothing.
+
+## Why keep TTL in its own map instead of storing it on the Node?
+
+Because most keys don't actually have an expiry. If TTL lived directly on the Node struct, every entry would carry that field around whether it needed it or not.
+
+A separate `unordered_map<string, time_point>` means only keys that actually expire pay for it. It also keeps the LRU logic completely unaware that time exists — eviction and ordering don't need to know anything about expiry, and expiry doesn't need to touch the list. Two concerns, two structures, no tangled logic.
+
+## Why doesn't `EXISTS` refresh recency, but `GET` does?
+
+`GET` actually retrieves the value — that's a real use of the key, so bumping it to "recently used" makes sense.
+
+`EXISTS` only checks whether a key is present; it never touches the value. Counting that as a "use" felt wrong, so it's deliberately left out of the recency update — just checking if something is there shouldn't be enough to save it from eviction.
+
+## Why plain files instead of a real database?
+
+Mostly to keep the project dependency-free — no server to install, no drivers to configure, just clone it and run it. That fits a project meant to be simple to read and build more than one meant to scale.
+
+The save/load format matches that philosophy: a plain tab-separated snapshot of keys and values, written out on save and replayed on load. Nothing clever — just enough to survive a restart.
 
 ## Complexity
 
@@ -67,9 +85,4 @@ Keeps the project dependency-free and easy to build anywhere. The save/load logi
 | EXISTS | O(1) average |
 | Eviction | O(1) |
 
-## Known limitations (possible future work)
 
-- TTLs are not persisted across restarts (reloaded keys never expire)
-- Single-threaded — no concurrent access handling
-- Persistence is a flat file, not a real database (could swap in SQLite)
-- No network interface — everything runs through a local CLI (could add a TCP server for multi-client access, similar to real Redis)
